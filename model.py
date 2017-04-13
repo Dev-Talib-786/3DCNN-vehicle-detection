@@ -102,16 +102,35 @@ def ssd_model(sess, voxel_shape=(300, 300, 300),activation=tf.nn.relu):
     sess.run(tf.variables_initializer(initialized_var))
     return bnb_model, voxel
 
-def loss_func(model, map_shape=(90, 100, 10)):
+def loss_func(model):
     # center = tf.placeholder(tf.float32, [batch_num, None, 3])
     g_map = tf.placeholder(tf.float32, model.cordinate.get_shape().as_list()[:4])
     g_cord = tf.placeholder(tf.float32, model.cordinate.get_shape().as_list())
     object_loss = tf.multiply(g_map, model.objectness[:, :, :, :, 0])
     non_gmap = tf.subtract(tf.ones_like(g_map, dtype=tf.float32), g_map)
     nonobject_loss = tf.multiply(non_gmap, model.objectness[:, :, :, :, 1])
-    sum_object_loss = tf.add(tf.exp(object_loss), tf.exp(nonobject_loss))
-    bunbo = tf.add(tf.exp(model.objectness[:, :, :, :, 0]), tf.exp(model.objectness[:, :, :, :, 1]))
-    obj_loss = 0.001 * tf.reduce_sum(tf.div(sum_object_loss, bunbo))
+    # sum_object_loss = tf.add(tf.exp(object_loss), tf.exp(nonobject_loss))
+    sum_object_loss = tf.exp(-tf.add(object_loss, nonobject_loss))
+    bunbo = tf.add(tf.exp(-model.objectness[:, :, :, :, 0]), tf.exp(-model.objectness[:, :, :, :, 1]))
+    obj_loss = 0.005 * tf.reduce_sum(-tf.log(tf.div(sum_object_loss, bunbo)))
+
+    # g_cord   [batch, num, 24]
+    # cord_loss  [batch, num, 24]
+    cord_diff = tf.multiply(g_map, tf.reduce_sum(tf.square(tf.subtract(model.cordinate, g_cord)), 4))
+    cord_loss = tf.reduce_sum(cord_diff)
+    return tf.add(obj_loss, cord_loss), g_map, g_cord
+
+def loss_func2(model):
+    # center = tf.placeholder(tf.float32, [batch_num, None, 3])
+    g_map = tf.placeholder(tf.float32, model.cordinate.get_shape().as_list()[:4])
+    g_cord = tf.placeholder(tf.float32, model.cordinate.get_shape().as_list())
+    object_loss = tf.multiply(g_map, model.objectness[:, :, :, :, 0])
+    non_gmap = tf.subtract(tf.ones_like(g_map, dtype=tf.float32), g_map)
+    nonobject_loss = tf.multiply(non_gmap, model.objectness[:, :, :, :, 1])
+    # sum_object_loss = tf.add(tf.exp(object_loss), tf.exp(nonobject_loss))
+    sum_object_loss = tf.exp(-tf.add(object_loss, nonobject_loss))
+    bunbo = tf.add(tf.exp(-model.objectness[:, :, :, :, 0]), tf.exp(-model.objectness[:, :, :, :, 1]))
+    obj_loss = 0.005 * tf.reduce_sum(-tf.log(tf.div(sum_object_loss, bunbo)))
 
     # g_cord   [batch, num, 24]
     # cord_loss  [batch, num, 24]
@@ -127,7 +146,7 @@ def create_optimizer(all_loss):
 def train(batch_num, velodyne_path, label_path=None, calib_path=None, resolution=0.2, dataformat="pcd", label_type="txt", is_velo_cam=False):
     # tf Graph input
     batch_size = batch_num
-    training_epochs = 10
+    training_epochs = 2
 
     with tf.Session() as sess:
         model, voxel = ssd_model(sess, voxel_shape=(360, 400, 40), activation=tf.nn.relu)
@@ -149,6 +168,69 @@ def train(batch_num, velodyne_path, label_path=None, calib_path=None, resolution
 
         print("Optimization Finished!")
         saver.save(sess, "velodyne_1th_try.ckpt")
+
+def test(batch_num, velodyne_path, label_path=None, calib_path=None, resolution=0.2, dataformat="pcd", label_type="txt", is_velo_cam=False):
+    # tf Graph input
+    batch_size = batch_num # 1
+    training_epochs = 10
+    p = []
+    pc = None
+    bounding_boxes = None
+    places = None
+    rotates = None
+    size = None
+    proj_velo = None
+
+    if dataformat == "bin":
+        pc = load_pc_from_bin(velodyne_path)
+    elif dataformat == "pcd":
+        pc = load_pc_from_pcd(velodyne_path)
+
+    if calib_path:
+        calib = read_calib_file(calib_path)
+        proj_velo = proj_to_velo(calib)[:, :3]
+
+    if label_path:
+        places, rotates, size = read_labels(label_path, label_type, calib_path=calib_path, is_velo_cam=is_velo_cam, proj_velo=proj_velo)
+
+    corners = get_boxcorners(places, rotates, size)
+    filter_car_data(corners)
+    pc = filter_camera_angle(pc)
+
+    voxel =  raw_to_voxel(pc, resolution=resolution)
+    center_sphere = center_to_sphere(places, size, resolution=resolution)
+    corner_label = corner_to_train(corners, center_sphere, resolution=resolution)
+    g_map = create_objectness_label(center_sphere, resolution=resolution)
+    g_cord = corner_label.reshape(corner_label.shape[0], -1)
+
+    voxel_x = voxel.reshape(1, voxel.shape[0], voxel.shape[1], voxel.shape[2], 1)
+
+    with tf.Session() as sess:
+        model, voxel = ssd_model(sess, voxel_shape=(360, 400, 40), activation=tf.nn.relu)
+        # optimizer = create_optimizer(total_loss)
+        saver = tf.train.Saver()
+        new_saver = tf.train.import_meta_graph("velodyne_1th_try.ckpt.meta")
+        last_model = tf.train.latest_checkpoint('./')
+        # total_loss, g_map, g_cord = loss_func(model)
+
+        saver.restore(sess, last_model)
+
+        objectness = model.objectness
+        cordinate = model.cordinate
+
+        objectness = sess.run(objectness, feed_dict={voxel: voxel_x})[0, :, :, :, 0]
+        cordinate = sess.run(cordinate, feed_dict={voxel: voxel_x})
+        print objectness.shape, objectness.max(), objectness.min()
+        # center = np.argmax(objectness)
+        # print center
+        print np.where(objectness <= 1.3)
+        center = np.array([[89, 99, 9]])
+        prob = objectness[89, 99, 9]
+        print prob
+        pred_center = sphere_to_center(center, resolution=resolution)
+        print pred_center
+        # corners = cordinate[center].reshape(-1, 3)
+        # pred_corners = corners +
 
 def lidar_generator(batch_num, velodyne_path, label_path=None, calib_path=None, resolution=0.2, dataformat="pcd", label_type="txt", is_velo_cam=False):
     velodynes_path = glob.glob(velodyne_path)
@@ -253,7 +335,12 @@ def process(velodyne_path, label_path=None, calib_path=None, resolution=0.2, dat
         optimizer = create_optimizer(total_loss)
 
 if __name__ == '__main__':
-    pcd_path = "/home/katou01/download/training/velodyne/*.bin"
-    label_path = "/home/katou01/download/training/label_2/*.txt"
-    calib_path = "/home/katou01/download/training/calib/*.txt"
-    train(30, pcd_path, label_path=label_path, resolution=0.25, calib_path=calib_path, dataformat="bin", is_velo_cam=True)
+    # pcd_path = "/home/katou01/download/training/velodyne/*.bin"
+    # label_path = "/home/katou01/download/training/label_2/*.txt"
+    # calib_path = "/home/katou01/download/training/calib/*.txt"
+    # train(30, pcd_path, label_path=label_path, resolution=0.25, calib_path=calib_path, dataformat="bin", is_velo_cam=True)
+
+    pcd_path = "/home/katou01/download/training/velodyne/000700.bin"
+    label_path = "/home/katou01/download/training/label_2/000700.txt"
+    calib_path = "/home/katou01/download/training/calib/000700.txt"
+    test(1, pcd_path, label_path=label_path, resolution=0.25, calib_path=calib_path, dataformat="bin", is_velo_cam=True)
